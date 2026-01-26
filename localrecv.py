@@ -50,12 +50,11 @@ HAS_WEB_INTERFACE = False
 DOWNLOAD_ENABLED = True
 
 # Setup logging
-logging.basicConfig(
-    level=logging.INFO,
-    format="%(asctime)s - %(levelname)s - %(message)s",
-    datefmt="%Y-%m-%d %H:%M:%S",
-)
 logger = logging.getLogger(__name__)
+logger.setLevel(logging.WARNING)  # Default: only warnings and errors
+handler = logging.StreamHandler()
+handler.setFormatter(logging.Formatter("%(asctime)s - %(levelname)s - %(message)s", datefmt="%Y-%m-%d %H:%M:%S"))
+logger.addHandler(handler)
 
 
 class CryptoUtils:
@@ -702,8 +701,20 @@ async def main():
         default="localrecv",
         help="Device name to announce on network (default: localrecv)",
     )
+    parser.add_argument(
+        "-v",
+        "--verbose",
+        action="store_true",
+        help="Enable verbose output (show all INFO level logs)",
+    )
 
     args = parser.parse_args()
+
+    # Set logging level based on verbose flag
+    if args.verbose:
+        logger.setLevel(logging.INFO)
+    else:
+        logger.setLevel(logging.WARNING)
 
     server = LocalSendServer(name=args.name)
 
