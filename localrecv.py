@@ -652,8 +652,8 @@ class LocalSendServer:
             await site.start()
 
             logger.info(f"HTTPS server started on port {self.port}")
-            logger.info(f"Device name: {self.name}")
-            logger.info(f"Files will be saved to: {self.save_dir}")
+            print(f"Device name: {self.name}")
+            print(f"Files will be saved to: {self.save_dir}")
         except Exception as e:
             logger.error(f"Failed to start HTTPS server: {e}")
             raise
