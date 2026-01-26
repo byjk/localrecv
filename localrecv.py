@@ -23,7 +23,6 @@ import os
 import socket
 import ssl
 import struct
-import sys
 import tempfile
 import time
 import uuid
@@ -31,11 +30,10 @@ from datetime import UTC, datetime, timedelta
 from pathlib import Path
 from typing import Any, Dict, Optional, Set
 
-import aiohttp
 from aiohttp import web
 from cryptography import x509
 from cryptography.hazmat.backends import default_backend
-from cryptography.hazmat.primitives import hashes, serialization
+from cryptography.hazmat.primitives import serialization
 from cryptography.hazmat.primitives.asymmetric import ed25519
 from cryptography.x509.oid import NameOID
 
@@ -422,7 +420,6 @@ class LocalSendServer:
         try:
             session_id = request.query.get("sessionId")
             file_id = request.query.get("fileId")
-            token = request.query.get("token", "")
 
             if not session_id or not file_id:
                 return web.json_response(
