@@ -6,7 +6,7 @@ A console script that implements the LocalSend protocol to receive files
 automatically over the local network.
 
 Usage:
-    python localrecv.py [--name DEVICE_NAME]
+    python localrecv.py [--name DEVICE_NAME] --verbose
 
 Example:
     python localrecv.py --name "My Server"
@@ -46,6 +46,33 @@ DEVICE_TYPE = "server"
 DEVICE_MODEL = "Python LocalRecv"
 HAS_WEB_INTERFACE = False
 DOWNLOAD_ENABLED = True
+
+# Name generation arrays
+COLOR_NAMES = [
+    "Crimson",
+    "Turquoise",
+    "Lavender",
+    "Emerald",
+    "Amber",
+    "Indigo",
+    "Coral",
+    "Silver",
+    "Maroon",
+    "Navy blue"
+]
+
+POKEMON_NAMES = [
+    "Flametrix",
+    "Aquarion",
+    "Thornyte",
+    "Voltiger",
+    "Shadowisk",
+    "Lumishell",
+    "Frostail",
+    "Terraclaw",
+    "Mistwing",
+    "Sparkodon"
+]
 
 # Setup logging
 logger = logging.getLogger(__name__)
@@ -456,7 +483,7 @@ class LocalSendServer:
             with open(file_path, "wb") as f:
                 f.write(file_data)
 
-            logger.info(f"Received file: {file_name} ({actual_size} bytes)")
+            print(f"Received file: {file_name} ({actual_size} bytes)")
 
             # Clean up session if all files uploaded
             # For simplicity, we keep the session for now
@@ -594,9 +621,24 @@ class LocalSendServer:
 
     # Main Server
 
+    @web.middleware
+    async def logging_middleware(self, request: web.Request, handler):
+        """Middleware to log all incoming requests."""
+        client_ip = request.remote
+        path = request.path
+        method = request.method
+        logger.info(f"Incoming request: {method} {path} from {client_ip}")
+        try:
+            response = await handler(request)
+            logger.info(f"Response: {response.status} for {method} {path} from {client_ip}")
+            return response
+        except Exception as e:
+            logger.error(f"Error handling {method} {path} from {client_ip}: {e}")
+            raise
+
     async def start_http_server(self):
         """Start HTTPS server."""
-        app = web.Application()
+        app = web.Application(middlewares=[self.logging_middleware])
 
         # API routes - v3 (current version)
         app.router.add_post("/api/localsend/v3/nonce", self.handle_nonce)
@@ -651,7 +693,9 @@ class LocalSendServer:
             )
             await site.start()
 
-            logger.info(f"HTTPS server started on port {self.port}")
+            logger.info(f"HTTPS server started on 0.0.0.0:{self.port}")
+            logger.info(f"Local IPs for certificate: {', '.join(self.local_ips)}")
+            logger.info(f"Certificate SAN includes: {self.local_ips}")
             print(f"Device name: {self.name}")
             print(f"Files will be saved to: {self.save_dir}")
         except Exception as e:
@@ -688,6 +732,14 @@ class LocalSendServer:
             logger.info("Server stopped")
 
 
+def generate_default_name() -> str:
+    """Generate a random default name from color and pokemon names."""
+    import random
+    color = random.choice(COLOR_NAMES)
+    pokemon = random.choice(POKEMON_NAMES)
+    return f"{color} {pokemon}"
+
+
 async def main():
     """Main entry point."""
     parser = argparse.ArgumentParser(
@@ -695,8 +747,8 @@ async def main():
     )
     parser.add_argument(
         "--name",
-        default="localrecv",
-        help="Device name to announce on network (default: localrecv)",
+        default=generate_default_name(),
+        help="Device name to announce on network",
     )
     parser.add_argument(
         "-v",
