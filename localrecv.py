@@ -261,6 +261,33 @@ class NetworkUtils:
 class LocalSendServer:
     """LocalSend protocol server implementation."""
 
+    @staticmethod
+    def sanitize_filename(filename: str) -> str:
+        """
+        Sanitize filename to prevent path traversal attacks.
+        
+        Removes any directory components and ensures the filename
+        is safe to use within the save directory.
+        
+        Args:
+            filename: The filename to sanitize
+            
+        Returns:
+            A safe filename containing only the basename
+        """
+        # Get only the basename, removing any path components
+        safe_name = os.path.basename(filename)
+        
+        # If basename is empty after sanitization, use a default
+        if not safe_name or safe_name in ('.', '..'):
+            safe_name = f"file_{uuid.uuid4().hex[:8]}"
+        
+        # Additional check: ensure no path traversal characters remain
+        if '..' in safe_name or '/' in safe_name or '\\' in safe_name:
+            safe_name = f"file_{uuid.uuid4().hex[:8]}"
+        
+        return safe_name
+
     def __init__(self, name: str = "localrecv", port: int = DEFAULT_PORT):
         self.name = name
         self.port = port
@@ -421,7 +448,7 @@ class LocalSendServer:
             # Prepare file paths
             file_paths = {}
             for file_id, file_info in files.items():
-                file_name = file_info.get("fileName", f"file_{file_id}")
+                file_name = self.sanitize_filename(file_info.get("fileName", f"file_{file_id}"))
                 file_paths[file_id] = file_name
 
             # Store session data
@@ -480,6 +507,26 @@ class LocalSendServer:
 
             # Save file
             file_path = self.save_dir / file_name
+            
+            # Final security check: ensure the resolved path is within save_dir
+            try:
+                resolved_path = file_path.resolve()
+                resolved_save_dir = self.save_dir.resolve()
+                
+                # Check if the resolved path starts with the save directory
+                if not str(resolved_path).startswith(str(resolved_save_dir)):
+                    logger.warning(
+                        f"Path traversal attempt detected: {file_name} -> {resolved_path}"
+                    )
+                    return web.json_response(
+                        {"message": "Invalid file path"}, status=400
+                    )
+            except Exception as e:
+                logger.error(f"Error resolving file path: {e}")
+                return web.json_response(
+                    {"message": "Invalid file path"}, status=400
+                )
+            
             with open(file_path, "wb") as f:
                 f.write(file_data)
 
