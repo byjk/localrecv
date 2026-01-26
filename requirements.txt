@@ -1,0 +1,7 @@
+# LocalRecv - Python LocalSend Server Dependencies
+
+# Async HTTP server
+aiohttp>=3.9.0
+
+# Cryptographic operations
+cryptography>=41.0.0

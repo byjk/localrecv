@@ -1,0 +1,732 @@
+#!/usr/bin/env python3
+"""
+LocalRecv - LocalSend Protocol Server in Python
+
+A console script that implements the LocalSend protocol to receive files
+automatically over the local network.
+
+Usage:
+    python localrecv.py [--name DEVICE_NAME]
+
+Example:
+    python localrecv.py --name "My Server"
+"""
+
+import argparse
+import asyncio
+import base64
+import hashlib
+import ipaddress
+import json
+import logging
+import os
+import socket
+import ssl
+import struct
+import sys
+import tempfile
+import time
+import uuid
+from datetime import UTC, datetime, timedelta
+from pathlib import Path
+from typing import Any, Dict, Optional, Set
+
+import aiohttp
+from aiohttp import web
+from cryptography import x509
+from cryptography.hazmat.backends import default_backend
+from cryptography.hazmat.primitives import hashes, serialization
+from cryptography.hazmat.primitives.asymmetric import ed25519
+from cryptography.x509.oid import NameOID
+
+# Constants
+DEFAULT_PORT = 53317
+MULTICAST_GROUP = "224.0.0.167"
+MULTICAST_PORT = 53317
+PROTOCOL_VERSION = "2.1"
+DEVICE_TYPE = "server"
+DEVICE_MODEL = "Python LocalRecv"
+HAS_WEB_INTERFACE = False
+DOWNLOAD_ENABLED = True
+
+# Setup logging
+logging.basicConfig(
+    level=logging.INFO,
+    format="%(asctime)s - %(levelname)s - %(message)s",
+    datefmt="%Y-%m-%d %H:%M:%S",
+)
+logger = logging.getLogger(__name__)
+
+
+class CryptoUtils:
+    """Cryptographic utilities for LocalSend protocol."""
+
+    @staticmethod
+    def generate_ed25519_keypair() -> tuple[ed25519.Ed25519PrivateKey, ed25519.Ed25519PublicKey]:
+        """Generate Ed25519 key pair."""
+        private_key = ed25519.Ed25519PrivateKey.generate()
+        public_key = private_key.public_key()
+        return private_key, public_key
+
+    @staticmethod
+    def private_key_to_pem(private_key: ed25519.Ed25519PrivateKey) -> str:
+        """Export private key to PEM format."""
+        pem = private_key.private_bytes(
+            encoding=serialization.Encoding.PEM,
+            format=serialization.PrivateFormat.PKCS8,
+            encryption_algorithm=serialization.NoEncryption(),
+        )
+        return pem.decode("utf-8")
+
+    @staticmethod
+    def public_key_to_pem(public_key: ed25519.Ed25519PublicKey) -> str:
+        """Export public key to PEM format."""
+        pem = public_key.public_bytes(
+            encoding=serialization.Encoding.PEM,
+            format=serialization.PublicFormat.SubjectPublicKeyInfo,
+        )
+        return pem.decode("utf-8")
+
+    @staticmethod
+    def public_key_to_der(public_key: ed25519.Ed25519PublicKey) -> bytes:
+        """Export public key to DER format."""
+        return public_key.public_bytes(
+            encoding=serialization.Encoding.DER,
+            format=serialization.PublicFormat.SubjectPublicKeyInfo,
+        )
+
+    @staticmethod
+    def generate_self_signed_cert(
+        private_key: ed25519.Ed25519PrivateKey,
+        public_key: ed25519.Ed25519PublicKey,
+        ip_addresses: list[str],
+        common_name: str,
+    ) -> tuple[str, str]:
+        """
+        Generate self-signed certificate for given IP addresses.
+
+        Returns: (cert_pem, private_key_pem)
+        """
+        subject = issuer = x509.Name(
+            [
+                x509.NameAttribute(NameOID.COMMON_NAME, common_name),
+                x509.NameAttribute(NameOID.ORGANIZATION_NAME, "LocalRecv"),
+                x509.NameAttribute(NameOID.ORGANIZATIONAL_UNIT_NAME, "Device"),
+            ]
+        )
+
+        # Build SAN (Subject Alternative Names) extension
+        san_names = [x509.DNSName(common_name)]
+        for ip in ip_addresses:
+            try:
+                san_names.append(x509.IPAddress(ipaddress.ip_address(ip)))
+            except ValueError:
+                pass
+
+        cert_builder = (
+            x509.CertificateBuilder()
+            .subject_name(subject)
+            .issuer_name(issuer)
+            .public_key(public_key)
+            .serial_number(x509.random_serial_number())
+            .not_valid_before(datetime.now(UTC))
+            .not_valid_after(datetime.now(UTC) + timedelta(days=365))
+            .add_extension(
+                x509.SubjectAlternativeName(san_names),
+                critical=False,
+            )
+        )
+
+        # Sign certificate with Ed25519 (hash must be None for Ed25519)
+        certificate = cert_builder.sign(private_key, None, default_backend())
+
+        cert_pem = certificate.public_bytes(serialization.Encoding.PEM).decode("utf-8")
+        key_pem = CryptoUtils.private_key_to_pem(private_key)
+
+        return cert_pem, key_pem
+
+    @staticmethod
+    def generate_fingerprint(
+        public_key: ed25519.Ed25519PublicKey,
+        private_key: ed25519.Ed25519PrivateKey,
+        salt: bytes,
+    ) -> str:
+        """
+        Generate fingerprint token.
+
+        Format: sha256.{hash_base64}.{salt_base64}.ed25519.{signature_base64}
+        """
+        public_key_der = CryptoUtils.public_key_to_der(public_key)
+        hash_input = public_key_der + salt
+        hash_bytes = hashlib.sha256(hash_input).digest()
+
+        signature = private_key.sign(hash_bytes)
+
+        hash_b64 = base64.b64encode(hash_bytes).decode("utf-8")
+        salt_b64 = base64.b64encode(salt).decode("utf-8")
+        signature_b64 = base64.b64encode(signature).decode("utf-8")
+
+        return f"sha256.{hash_b64}.{salt_b64}.ed25519.{signature_b64}"
+
+    @staticmethod
+    def generate_timestamp_fingerprint(
+        public_key: ed25519.Ed25519PublicKey,
+        private_key: ed25519.Ed25519PrivateKey,
+    ) -> str:
+        """Generate fingerprint with timestamp-based salt (8 bytes, little-endian)."""
+        timestamp = int(time.time())
+        salt = struct.pack("<Q", timestamp)
+        return CryptoUtils.generate_fingerprint(public_key, private_key, salt)
+
+    @staticmethod
+    def generate_nonce() -> str:
+        """Generate random nonce (32 bytes)."""
+        nonce = os.urandom(32)
+        return base64.b64encode(nonce).decode("utf-8")
+
+    @staticmethod
+    def validate_nonce(nonce_b64: str) -> bool:
+        """Validate nonce length (16-128 bytes after base64 decode)."""
+        try:
+            nonce = base64.b64decode(nonce_b64)
+            return 16 <= len(nonce) <= 128
+        except Exception:
+            return False
+
+
+class NetworkUtils:
+    """Network utilities for interface discovery."""
+
+    @staticmethod
+    def get_local_ips() -> Set[str]:
+        """Get all local IP addresses."""
+        ips: Set[str] = set()
+        try:
+            # Get hostname and resolve it
+            hostname = socket.gethostname()
+            addrinfos = socket.getaddrinfo(hostname, None)
+
+            for addrinfo in addrinfos:
+                ip = addrinfo[4][0]
+                # Filter out IPv6 link-local and loopback
+                if ":" in ip:
+                    if ip.startswith("fe80:") or ip == "::1":
+                        continue
+                else:
+                    if ip.startswith("127."):
+                        continue
+                ips.add(ip)
+
+            # Also try to get from socket directly
+            s = socket.socket(socket.AF_INET, socket.SOCK_DGRAM)
+            try:
+                # Doesn't need to be reachable
+                s.connect(("8.8.8.8", 80))
+                ips.add(s.getsockname()[0])
+            except Exception:
+                pass
+            finally:
+                s.close()
+
+        except Exception as e:
+            logger.warning(f"Error getting local IPs: {e}")
+
+        return ips
+
+
+class LocalSendServer:
+    """LocalSend protocol server implementation."""
+
+    def __init__(self, name: str = "localrecv", port: int = DEFAULT_PORT):
+        self.name = name
+        self.port = port
+        self.local_ips: Set[str] = set()
+        self.private_key: Optional[ed25519.Ed25519PrivateKey] = None
+        self.public_key: Optional[ed25519.Ed25519PublicKey] = None
+        self.fingerprint: str = ""
+        self.cert_pem: str = ""
+        self.key_pem: str = ""
+
+        # Nonce storage (client identifier -> nonce)
+        self.received_nonces: Dict[str, str] = {}
+        self.generated_nonces: Dict[str, str] = {}
+
+        # Session storage (session_id -> session data)
+        self.sessions: Dict[str, Dict[str, Any]] = {}
+
+        # Running state
+        self.running = True
+
+        # Save directory (current working directory)
+        self.save_dir = Path.cwd()
+
+    def initialize_crypto(self):
+        """Initialize cryptographic keys and certificates."""
+        logger.info("Generating cryptographic keys...")
+        self.private_key, self.public_key = CryptoUtils.generate_ed25519_keypair()
+        self.fingerprint = CryptoUtils.generate_timestamp_fingerprint(
+            self.public_key, self.private_key
+        )
+        logger.info(f"Fingerprint: {self.fingerprint[:50]}...")
+
+    def initialize_certificates(self):
+        """Generate self-signed certificates for all local IPs."""
+        self.local_ips = NetworkUtils.get_local_ips()
+        if not self.local_ips:
+            logger.warning("No local IPs found, using 0.0.0.0")
+            self.local_ips = {"0.0.0.0"}
+
+        logger.info(f"Local IPs: {', '.join(self.local_ips)}")
+
+        # Generate certificate with all local IPs in SAN
+        self.cert_pem, self.key_pem = CryptoUtils.generate_self_signed_cert(
+            self.private_key,
+            self.public_key,
+            list(self.local_ips),
+            self.name,
+        )
+        logger.info("Self-signed certificate generated")
+
+    def get_register_response(self) -> Dict[str, Any]:
+        """Get register response DTO."""
+        return {
+            "alias": self.name,
+            "version": PROTOCOL_VERSION,
+            "deviceModel": DEVICE_MODEL,
+            "deviceType": DEVICE_TYPE,
+            "fingerprint": self.fingerprint,
+            "hasWebInterface": HAS_WEB_INTERFACE,
+        }
+
+    def get_multicast_dto(self, announcement: bool = True) -> Dict[str, Any]:
+        """Get multicast DTO."""
+        return {
+            "alias": self.name,
+            "version": PROTOCOL_VERSION,
+            "deviceModel": DEVICE_MODEL,
+            "deviceType": DEVICE_TYPE,
+            "fingerprint": self.fingerprint,
+            "port": self.port,
+            "protocol": "https",
+            "download": DOWNLOAD_ENABLED,
+            "announcement": announcement,
+            "announce": announcement,
+        }
+
+    def get_client_identifier(self, request: web.Request) -> str:
+        """Get client identifier from request."""
+        # For HTTPS, extract from peer certificate
+        if request.transport.get_extra_info("sslcontext"):
+            peer_cert = request.transport.get_extra_info("peercert")
+            if peer_cert:
+                # Extract public key from certificate
+                try:
+                    cert_der = ssl.PEM_cert_to_DER_cert(peer_cert)
+                    cert = x509.load_der_x509_certificate(cert_der, default_backend())
+                    public_key_der = cert.public_key().public_bytes(
+                        encoding=serialization.Encoding.DER,
+                        format=serialization.PublicFormat.SubjectPublicKeyInfo,
+                    )
+                    return base64.b64encode(public_key_der).decode("utf-8")
+                except Exception as e:
+                    logger.debug(f"Could not extract public key from cert: {e}")
+
+        # Fallback to IP address
+        peername = request.transport.get_extra_info("peername")
+        if peername:
+            return peername[0]
+        return "unknown"
+
+    # HTTP Handlers
+
+    async def handle_nonce(self, request: web.Request) -> web.Response:
+        """Handle nonce exchange endpoint."""
+        try:
+            data = await request.json()
+            client_nonce = data.get("nonce", "")
+
+            if not CryptoUtils.validate_nonce(client_nonce):
+                logger.warning(f"Invalid nonce received from {request.remote}")
+                return web.json_response(
+                    {"message": "Invalid nonce"}, status=400
+                )
+
+            client_id = self.get_client_identifier(request)
+
+            # Store received nonce
+            self.received_nonces[client_id] = client_nonce
+
+            # Generate new nonce for client
+            new_nonce = CryptoUtils.generate_nonce()
+            self.generated_nonces[client_id] = new_nonce
+
+            logger.info(f"Nonce exchange with {client_id}")
+
+            return web.json_response({"nonce": new_nonce})
+
+        except Exception as e:
+            logger.error(f"Error in nonce handler: {e}")
+            return web.json_response({"message": str(e)}, status=400)
+
+    async def handle_register(self, request: web.Request) -> web.Response:
+        """Handle register endpoint."""
+        try:
+            data = await request.json()
+            logger.info(f"Register request from: {data.get('alias', 'unknown')}")
+
+            return web.json_response(self.get_register_response())
+
+        except Exception as e:
+            logger.error(f"Error in register handler: {e}")
+            return web.json_response({"message": str(e)}, status=400)
+
+    async def handle_prepare_upload(self, request: web.Request) -> web.Response:
+        """Handle prepare-upload endpoint."""
+        try:
+            data = await request.json()
+            info = data.get("info", {})
+            files = data.get("files", {})
+
+            logger.info(
+                f"Prepare upload from {info.get('alias', 'unknown')} with {len(files)} file(s)"
+            )
+
+            # Generate session ID
+            session_id = str(uuid.uuid4())
+
+            # Prepare file paths
+            file_paths = {}
+            for file_id, file_info in files.items():
+                file_name = file_info.get("fileName", f"file_{file_id}")
+                file_paths[file_id] = file_name
+
+            # Store session data
+            self.sessions[session_id] = {
+                "info": info,
+                "files": files,
+                "file_paths": file_paths,
+                "created_at": time.time(),
+            }
+
+            logger.info(f"Session {session_id} prepared for {len(files)} file(s)")
+
+            return web.json_response(
+                {"sessionId": session_id, "files": file_paths}
+            )
+
+        except Exception as e:
+            logger.error(f"Error in prepare-upload handler: {e}")
+            return web.json_response({"message": str(e)}, status=400)
+
+    async def handle_upload(self, request: web.Request) -> web.Response:
+        """Handle file upload endpoint."""
+        try:
+            session_id = request.query.get("sessionId")
+            file_id = request.query.get("fileId")
+            token = request.query.get("token", "")
+
+            if not session_id or not file_id:
+                return web.json_response(
+                    {"message": "Missing sessionId or fileId"}, status=400
+                )
+
+            if session_id not in self.sessions:
+                return web.json_response({"message": "Invalid session"}, status=400)
+
+            session = self.sessions[session_id]
+            files = session["files"]
+            file_paths = session["file_paths"]
+
+            if file_id not in files:
+                return web.json_response({"message": "Invalid file ID"}, status=400)
+
+            file_info = files[file_id]
+            file_name = file_paths[file_id]
+            expected_size = file_info.get("size", 0)
+
+            # Read file data
+            reader = request.content
+            file_data = await reader.read()
+
+            actual_size = len(file_data)
+
+            if expected_size > 0 and actual_size != expected_size:
+                logger.warning(
+                    f"File size mismatch for {file_name}: expected {expected_size}, got {actual_size}"
+                )
+
+            # Save file
+            file_path = self.save_dir / file_name
+            with open(file_path, "wb") as f:
+                f.write(file_data)
+
+            logger.info(f"Received file: {file_name} ({actual_size} bytes)")
+
+            # Clean up session if all files uploaded
+            # For simplicity, we keep the session for now
+
+            return web.Response(status=200)
+
+        except Exception as e:
+            logger.error(f"Error in upload handler: {e}")
+            return web.json_response({"message": str(e)}, status=500)
+
+    async def handle_cancel(self, request: web.Request) -> web.Response:
+        """Handle cancel endpoint."""
+        try:
+            session_id = request.query.get("sessionId")
+
+            if session_id and session_id in self.sessions:
+                logger.info(f"Session {session_id} cancelled")
+                del self.sessions[session_id]
+
+            return web.Response(status=200)
+
+        except Exception as e:
+            logger.error(f"Error in cancel handler: {e}")
+            return web.json_response({"message": str(e)}, status=400)
+
+    # UDP Multicast
+
+    async def multicast_listener(self):
+        """Listen for UDP multicast messages."""
+        logger.info(f"Starting UDP multicast listener on {MULTICAST_GROUP}:{MULTICAST_PORT}")
+
+        # Create UDP socket
+        sock = socket.socket(socket.AF_INET, socket.SOCK_DGRAM, socket.IPPROTO_UDP)
+        sock.setsockopt(socket.SOL_SOCKET, socket.SO_REUSEADDR, 1)
+
+        # Bind to multicast port
+        try:
+            sock.bind(("", MULTICAST_PORT))
+        except OSError as e:
+            logger.error(f"Failed to bind to UDP port {MULTICAST_PORT}: {e}")
+            return
+
+        # Join multicast group on all interfaces
+        for ip in self.local_ips:
+            try:
+                mreq = struct.pack(
+                    "4sl",
+                    socket.inet_aton(MULTICAST_GROUP),
+                    socket.INADDR_ANY,
+                )
+                sock.setsockopt(socket.IPPROTO_IP, socket.IP_ADD_MEMBERSHIP, mreq)
+            except Exception as e:
+                logger.debug(f"Could not join multicast group on {ip}: {e}")
+
+        sock.setblocking(False)
+
+        logger.info("UDP multicast listener started")
+
+        while self.running:
+            try:
+                # Use asyncio to wait for data
+                data, addr = await asyncio.get_event_loop().sock_recvfrom(sock, 65535)
+
+                try:
+                    dto = json.loads(data.decode("utf-8"))
+
+                    # Ignore our own announcements
+                    if dto.get("fingerprint") == self.fingerprint:
+                        continue
+
+                    # Check if this is an announcement
+                    is_announcement = dto.get("announcement") or dto.get("announce")
+
+                    if is_announcement:
+                        logger.debug(
+                            f"Received announcement from {dto.get('alias', 'unknown')} at {addr[0]}"
+                        )
+                        # Respond via multicast as fallback
+                        await self.send_multicast_response(addr[0])
+
+                except (json.JSONDecodeError, UnicodeDecodeError) as e:
+                    logger.debug(f"Could not parse multicast message: {e}")
+
+            except asyncio.CancelledError:
+                break
+            except Exception as e:
+                logger.error(f"Error in multicast listener: {e}")
+
+        sock.close()
+        logger.info("UDP multicast listener stopped")
+
+    async def send_multicast_response(self, target_ip: str):
+        """Send multicast response to target."""
+        try:
+            dto = self.get_multicast_dto(announcement=False)
+            data = json.dumps(dto).encode("utf-8")
+
+            # Create socket for sending
+            sock = socket.socket(socket.AF_INET, socket.SOCK_DGRAM)
+            sock.setsockopt(socket.IPPROTO_IP, socket.IP_MULTICAST_TTL, 2)
+            sock.sendto(data, (MULTICAST_GROUP, MULTICAST_PORT))
+            sock.close()
+
+            logger.debug(f"Sent multicast response to {target_ip}")
+
+        except Exception as e:
+            logger.debug(f"Could not send multicast response: {e}")
+
+    async def send_announcements(self):
+        """Send multicast announcements periodically."""
+        logger.info("Sending multicast announcements...")
+
+        dto = self.get_multicast_dto(announcement=True)
+        data = json.dumps(dto).encode("utf-8")
+
+        # Send announcements at different intervals
+        delays = [0.1, 0.5, 2.0]  # seconds
+
+        for delay in delays:
+            if not self.running:
+                break
+
+            await asyncio.sleep(delay)
+
+            try:
+                sock = socket.socket(socket.AF_INET, socket.SOCK_DGRAM)
+                sock.setsockopt(socket.IPPROTO_IP, socket.IP_MULTICAST_TTL, 2)
+                sock.sendto(data, (MULTICAST_GROUP, MULTICAST_PORT))
+                sock.close()
+
+                logger.info(f"Announcement sent (delay: {delay}s)")
+
+            except Exception as e:
+                logger.warning(f"Could not send announcement: {e}")
+
+    # Main Server
+
+    async def start_http_server(self):
+        """Start HTTPS server."""
+        app = web.Application()
+
+        # API routes - v3 (current version)
+        app.router.add_post("/api/localsend/v3/nonce", self.handle_nonce)
+        app.router.add_post("/api/localsend/v3/register", self.handle_register)
+        app.router.add_post(
+            "/api/localsend/v3/prepare-upload", self.handle_prepare_upload
+        )
+        app.router.add_post("/api/localsend/v3/upload", self.handle_upload)
+        app.router.add_post("/api/localsend/v3/cancel", self.handle_cancel)
+
+        # API routes - v2 (legacy, for backward compatibility)
+        app.router.add_post("/api/localsend/v2/register", self.handle_register)
+        app.router.add_post(
+            "/api/localsend/v2/prepare-upload", self.handle_prepare_upload
+        )
+        app.router.add_post("/api/localsend/v2/upload", self.handle_upload)
+        app.router.add_post("/api/localsend/v2/cancel", self.handle_cancel)
+
+        # Create SSL context
+        # Write certificates to temporary files for SSL context
+        cert_file = None
+        key_file = None
+        try:
+            with tempfile.NamedTemporaryFile(mode='w', suffix='.pem', delete=False) as f:
+                f.write(self.cert_pem)
+                cert_file = f.name
+            with tempfile.NamedTemporaryFile(mode='w', suffix='.pem', delete=False) as f:
+                f.write(self.key_pem)
+                key_file = f.name
+
+            ssl_context = ssl.create_default_context(ssl.Purpose.CLIENT_AUTH)
+            ssl_context.load_cert_chain(
+                certfile=cert_file,
+                keyfile=key_file,
+            )
+            logger.info("SSL context created successfully")
+        except Exception as e:
+            logger.error(f"Failed to create SSL context: {e}")
+            # Clean up temp files
+            if cert_file and os.path.exists(cert_file):
+                os.unlink(cert_file)
+            if key_file and os.path.exists(key_file):
+                os.unlink(key_file)
+            raise
+
+        try:
+            runner = web.AppRunner(app)
+            await runner.setup()
+
+            site = web.TCPSite(
+                runner, "0.0.0.0", self.port, ssl_context=ssl_context
+            )
+            await site.start()
+
+            logger.info(f"HTTPS server started on port {self.port}")
+            logger.info(f"Device name: {self.name}")
+            logger.info(f"Files will be saved to: {self.save_dir}")
+        except Exception as e:
+            logger.error(f"Failed to start HTTPS server: {e}")
+            raise
+
+    async def run(self):
+        """Run the server."""
+        # Initialize crypto and certificates
+        self.initialize_crypto()
+        self.initialize_certificates()
+
+        # Start tasks
+        tasks = [
+            asyncio.create_task(self.start_http_server()),
+            asyncio.create_task(self.multicast_listener()),
+            asyncio.create_task(self.send_announcements()),
+        ]
+
+        try:
+            # Wait for shutdown signal
+            while self.running:
+                await asyncio.sleep(1)
+        except asyncio.CancelledError:
+            pass
+        finally:
+            # Cancel all tasks
+            for task in tasks:
+                task.cancel()
+
+            # Wait for tasks to complete
+            await asyncio.gather(*tasks, return_exceptions=True)
+
+            logger.info("Server stopped")
+
+
+async def main():
+    """Main entry point."""
+    parser = argparse.ArgumentParser(
+        description="LocalRecv - LocalSend Protocol Server"
+    )
+    parser.add_argument(
+        "--name",
+        default="localrecv",
+        help="Device name to announce on network (default: localrecv)",
+    )
+
+    args = parser.parse_args()
+
+    server = LocalSendServer(name=args.name)
+
+    # Setup signal handlers for graceful shutdown
+    def signal_handler():
+        logger.info("Shutting down...")
+        server.running = False
+
+    import signal
+
+    loop = asyncio.get_event_loop()
+    for sig in (signal.SIGINT, signal.SIGTERM):
+        loop.add_signal_handler(sig, signal_handler)
+
+    try:
+        await server.run()
+    except KeyboardInterrupt:
+        signal_handler()
+    finally:
+        # Clean up signal handlers
+        for sig in (signal.SIGINT, signal.SIGTERM):
+            loop.remove_signal_handler(sig)
+
+
+if __name__ == "__main__":
+    asyncio.run(main())
