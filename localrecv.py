@@ -223,8 +223,34 @@ class NetworkUtils:
 
     @staticmethod
     def get_local_ips() -> Set[str]:
-        """Get all local IP addresses."""
+        """
+        Get all local IP addresses, filtering out VPN, virtual, and loopback interfaces.
+        Returns only IPs from physical network interfaces suitable for multicast.
+        """
         ips: Set[str] = set()
+        
+        # Prefixes to exclude (only truly problematic ones)
+        # Note: We allow 10.x.x.x and 172.16.x.x as they are common home network ranges
+        excluded_prefixes = {
+            "127.",           # Loopback
+            "169.254.",       # Link-local (APIPA)
+            "172.17.",        # Docker default bridge
+            "172.18.",        # Docker custom bridge
+            "172.19.",        # Docker custom bridge
+            "172.20.",        # Docker custom bridge
+            "172.21.",        # Docker custom bridge
+            "172.22.",        # Docker custom bridge
+            "172.23.",        # Docker custom bridge
+            "172.24.",        # Docker custom bridge
+            "172.25.",        # Docker custom bridge
+            "172.26.",        # Docker custom bridge
+            "172.27.",        # Docker custom bridge
+            "172.28.",        # Docker custom bridge
+            "172.29.",        # Docker custom bridge
+            "172.30.",        # Docker custom bridge
+            "172.31.",        # Docker/VPN range
+        }
+        
         try:
             # Get hostname and resolve it
             hostname = socket.gethostname()
@@ -237,16 +263,20 @@ class NetworkUtils:
                     if ip.startswith("fe80:") or ip == "::1":
                         continue
                 else:
-                    if ip.startswith("127."):
+                    # Skip excluded prefixes
+                    if any(ip.startswith(prefix) for prefix in excluded_prefixes):
                         continue
                 ips.add(ip)
 
-            # Also try to get from socket directly
+            # Also try to get from socket directly (gets the primary interface IP)
             s = socket.socket(socket.AF_INET, socket.SOCK_DGRAM)
             try:
                 # Doesn't need to be reachable
                 s.connect(("8.8.8.8", 80))
-                ips.add(s.getsockname()[0])
+                primary_ip = s.getsockname()[0]
+                # Only add if not in excluded prefixes
+                if not any(primary_ip.startswith(prefix) for prefix in excluded_prefixes):
+                    ips.add(primary_ip)
             except Exception:
                 pass
             finally:
@@ -310,6 +340,10 @@ class LocalSendServer:
 
         # Save directory (current working directory)
         self.save_dir = Path.cwd()
+
+        # Multicast socket tracking for proper cleanup
+        self.multicast_socket: Optional[socket.socket] = None
+        self.joined_multicast_groups: list[tuple[str, int]] = []  # List of (ip, interface_ip) tuples
 
     def initialize_crypto(self):
         """Initialize cryptographic keys and certificates."""
@@ -573,57 +607,86 @@ class LocalSendServer:
             logger.error(f"Failed to bind to UDP port {MULTICAST_PORT}: {e}")
             return
 
-        # Join multicast group on all interfaces
-        for ip in self.local_ips:
-            try:
-                mreq = struct.pack(
-                    "4sl",
-                    socket.inet_aton(MULTICAST_GROUP),
-                    socket.INADDR_ANY,
-                )
-                sock.setsockopt(socket.IPPROTO_IP, socket.IP_ADD_MEMBERSHIP, mreq)
-            except Exception as e:
-                logger.debug(f"Could not join multicast group on {ip}: {e}")
+        # Join multicast group on all valid interfaces
+        # This allows the server to receive multicast from any local network
+        if self.local_ips:
+            for ip in self.local_ips:
+                try:
+                    mreq = struct.pack(
+                        "4sl",
+                        socket.inet_aton(MULTICAST_GROUP),
+                        socket.INADDR_ANY,
+                    )
+                    sock.setsockopt(socket.IPPROTO_IP, socket.IP_ADD_MEMBERSHIP, mreq)
+                    self.joined_multicast_groups.append((MULTICAST_GROUP, ip))
+                    logger.info(f"Joined multicast group {MULTICAST_GROUP} on {ip}")
+                except Exception as e:
+                    logger.debug(f"Could not join multicast group on {ip}: {e}")
+        else:
+            logger.warning("No local IPs available for multicast group join")
 
         sock.setblocking(False)
 
+        # Store socket reference for cleanup
+        self.multicast_socket = sock
+
         logger.info("UDP multicast listener started")
 
-        while self.running:
-            try:
-                # Use asyncio to wait for data
-                data, addr = await asyncio.get_event_loop().sock_recvfrom(sock, 65535)
-
+        try:
+            while self.running:
                 try:
-                    dto = json.loads(data.decode("utf-8"))
+                    # Use asyncio to wait for data
+                    data, addr = await asyncio.get_event_loop().sock_recvfrom(sock, 65535)
 
-                    # Ignore our own announcements
-                    if dto.get("fingerprint") == self.fingerprint:
-                        continue
+                    try:
+                        dto = json.loads(data.decode("utf-8"))
 
-                    # Check if this is an announcement
-                    is_announcement = dto.get("announcement") or dto.get("announce")
+                        # Ignore our own announcements
+                        if dto.get("fingerprint") == self.fingerprint:
+                            continue
 
-                    if is_announcement:
-                        logger.debug(
-                            f"Received announcement from {dto.get('alias', 'unknown')} at {addr[0]}"
-                        )
-                        # Respond via multicast as fallback
-                        await self.send_multicast_response(addr[0])
+                        # Check if this is an announcement
+                        is_announcement = dto.get("announcement") or dto.get("announce")
 
-                except (json.JSONDecodeError, UnicodeDecodeError) as e:
-                    logger.debug(f"Could not parse multicast message: {e}")
+                        if is_announcement:
+                            logger.debug(
+                                f"Received announcement from {dto.get('alias', 'unknown')} at {addr[0]}"
+                            )
+                            # Respond via multicast as fallback
+                            await self.send_multicast_response(addr[0])
 
-            except asyncio.CancelledError:
-                break
+                    except (json.JSONDecodeError, UnicodeDecodeError) as e:
+                        logger.debug(f"Could not parse multicast message: {e}")
+
+                except asyncio.CancelledError:
+                    break
+                except Exception as e:
+                    logger.error(f"Error in multicast listener: {e}")
+        finally:
+            # Leave all multicast groups before closing socket
+            self._leave_multicast_groups(sock)
+            sock.close()
+            self.multicast_socket = None
+            logger.info("UDP multicast listener stopped")
+
+    def _leave_multicast_groups(self, sock: socket.socket):
+        """Leave all joined multicast groups to prevent routing table pollution."""
+        for group_addr, interface_ip in self.joined_multicast_groups:
+            try:
+                mreq = struct.pack(
+                    "4sl",
+                    socket.inet_aton(group_addr),
+                    socket.INADDR_ANY,
+                )
+                sock.setsockopt(socket.IPPROTO_IP, socket.IP_DROP_MEMBERSHIP, mreq)
+                logger.debug(f"Left multicast group {group_addr}")
             except Exception as e:
-                logger.error(f"Error in multicast listener: {e}")
-
-        sock.close()
-        logger.info("UDP multicast listener stopped")
+                logger.warning(f"Could not leave multicast group {group_addr}: {e}")
+        self.joined_multicast_groups.clear()
 
     async def send_multicast_response(self, target_ip: str):
         """Send multicast response to target."""
+        sock = None
         try:
             dto = self.get_multicast_dto(announcement=False)
             data = json.dumps(dto).encode("utf-8")
@@ -632,12 +695,17 @@ class LocalSendServer:
             sock = socket.socket(socket.AF_INET, socket.SOCK_DGRAM)
             sock.setsockopt(socket.IPPROTO_IP, socket.IP_MULTICAST_TTL, 2)
             sock.sendto(data, (MULTICAST_GROUP, MULTICAST_PORT))
-            sock.close()
 
             logger.debug(f"Sent multicast response to {target_ip}")
 
         except Exception as e:
             logger.debug(f"Could not send multicast response: {e}")
+        finally:
+            if sock:
+                try:
+                    sock.close()
+                except Exception:
+                    pass
 
     async def send_announcements(self):
         """Send multicast announcements periodically."""
@@ -655,16 +723,22 @@ class LocalSendServer:
 
             await asyncio.sleep(delay)
 
+            sock = None
             try:
                 sock = socket.socket(socket.AF_INET, socket.SOCK_DGRAM)
                 sock.setsockopt(socket.IPPROTO_IP, socket.IP_MULTICAST_TTL, 2)
                 sock.sendto(data, (MULTICAST_GROUP, MULTICAST_PORT))
-                sock.close()
 
                 logger.info(f"Announcement sent (delay: {delay}s)")
 
             except Exception as e:
                 logger.warning(f"Could not send announcement: {e}")
+            finally:
+                if sock:
+                    try:
+                        sock.close()
+                    except Exception:
+                        pass
 
     # Main Server
 
@@ -758,7 +832,7 @@ class LocalSendServer:
         # Start tasks
         tasks = [
             asyncio.create_task(self.start_http_server()),
-            asyncio.create_task(self.multicast_listener()),
+            # asyncio.create_task(self.multicast_listener()),
             asyncio.create_task(self.send_announcements()),
         ]
 
@@ -769,12 +843,24 @@ class LocalSendServer:
         except asyncio.CancelledError:
             pass
         finally:
+            # Ensure running flag is set to False
+            self.running = False
+            
             # Cancel all tasks
             for task in tasks:
                 task.cancel()
 
             # Wait for tasks to complete
             await asyncio.gather(*tasks, return_exceptions=True)
+
+            # Final cleanup of multicast socket if still open
+            if self.multicast_socket:
+                try:
+                    self._leave_multicast_groups(self.multicast_socket)
+                    self.multicast_socket.close()
+                    self.multicast_socket = None
+                except Exception as e:
+                    logger.warning(f"Error during final socket cleanup: {e}")
 
             logger.info("Server stopped")
 
