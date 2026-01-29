@@ -453,6 +453,16 @@ class LocalSendServer:
             logger.error(f"Error in nonce handler: {e}")
             return web.json_response({"message": str(e)}, status=400)
 
+    async def handle_info(self, request: web.Request) -> web.Response:
+        """Handle info endpoint (GET request for server discovery)."""
+        try:
+            logger.info(f"Info request from {request.remote}")
+            return web.json_response(self.get_register_response())
+
+        except Exception as e:
+            logger.error(f"Error in info handler: {e}")
+            return web.json_response({"message": str(e)}, status=500)
+
     async def handle_register(self, request: web.Request) -> web.Response:
         """Handle register endpoint."""
         try:
@@ -615,7 +625,7 @@ class LocalSendServer:
                     mreq = struct.pack(
                         "4sl",
                         socket.inet_aton(MULTICAST_GROUP),
-                        socket.INADDR_ANY,
+                        socket.inet_aton(ip),  # ← Use specific interface IP
                     )
                     sock.setsockopt(socket.IPPROTO_IP, socket.IP_ADD_MEMBERSHIP, mreq)
                     self.joined_multicast_groups.append((MULTICAST_GROUP, ip))
@@ -676,7 +686,7 @@ class LocalSendServer:
                 mreq = struct.pack(
                     "4sl",
                     socket.inet_aton(group_addr),
-                    socket.INADDR_ANY,
+                    socket.inet_aton(interface_ip),  # ← Use the specific interface IP
                 )
                 sock.setsockopt(socket.IPPROTO_IP, socket.IP_DROP_MEMBERSHIP, mreq)
                 logger.debug(f"Left multicast group {group_addr}")
@@ -762,6 +772,7 @@ class LocalSendServer:
         app = web.Application(middlewares=[self.logging_middleware])
 
         # API routes - v3 (current version)
+        app.router.add_get("/api/localsend/v3/info", self.handle_info)
         app.router.add_post("/api/localsend/v3/nonce", self.handle_nonce)
         app.router.add_post("/api/localsend/v3/register", self.handle_register)
         app.router.add_post(
@@ -771,12 +782,22 @@ class LocalSendServer:
         app.router.add_post("/api/localsend/v3/cancel", self.handle_cancel)
 
         # API routes - v2 (legacy, for backward compatibility)
+        app.router.add_get("/api/localsend/v2/info", self.handle_info)
         app.router.add_post("/api/localsend/v2/register", self.handle_register)
         app.router.add_post(
             "/api/localsend/v2/prepare-upload", self.handle_prepare_upload
         )
         app.router.add_post("/api/localsend/v2/upload", self.handle_upload)
         app.router.add_post("/api/localsend/v2/cancel", self.handle_cancel)
+
+        # API routes - v1 (legacy, for backward compatibility)
+        app.router.add_get("/api/localsend/v1/info", self.handle_info)
+        app.router.add_post("/api/localsend/v1/register", self.handle_register)
+        app.router.add_post(
+            "/api/localsend/v1/prepare-upload", self.handle_prepare_upload
+        )
+        app.router.add_post("/api/localsend/v1/upload", self.handle_upload)
+        app.router.add_post("/api/localsend/v1/cancel", self.handle_cancel)
 
         # Create SSL context
         # Write certificates to temporary files for SSL context
@@ -832,7 +853,7 @@ class LocalSendServer:
         # Start tasks
         tasks = [
             asyncio.create_task(self.start_http_server()),
-            # asyncio.create_task(self.multicast_listener()),
+            asyncio.create_task(self.multicast_listener()),
             asyncio.create_task(self.send_announcements()),
         ]
 
