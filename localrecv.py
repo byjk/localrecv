@@ -6,10 +6,10 @@ A console script that implements the LocalSend protocol to receive files
 automatically over the local network.
 
 Usage:
-    python localrecv.py [--name DEVICE_NAME] --verbose
+    python localrecv.py [--name DEVICE_NAME] [--output-dir DIR] [--verbose]
 
 Example:
-    python localrecv.py --name "My Server"
+    python localrecv.py --name "My Server" --output-dir ~/Downloads
 """
 
 import argparse
@@ -318,7 +318,7 @@ class LocalSendServer:
         
         return safe_name
 
-    def __init__(self, name: str = "localrecv", port: int = DEFAULT_PORT):
+    def __init__(self, name: str = "localrecv", port: int = DEFAULT_PORT, output_dir: Optional[str] = None):
         self.name = name
         self.port = port
         self.local_ips: Set[str] = set()
@@ -338,8 +338,14 @@ class LocalSendServer:
         # Running state
         self.running = True
 
-        # Save directory (current working directory)
-        self.save_dir = Path.cwd()
+        # Save directory (use specified output_dir or current working directory)
+        if output_dir:
+            self.save_dir = Path(output_dir).expanduser().resolve()
+        else:
+            self.save_dir = Path.cwd()
+
+        # Ensure the save directory exists
+        self.save_dir.mkdir(parents=True, exist_ok=True)
 
         # Multicast socket tracking for proper cleanup
         self.multicast_socket: Optional[socket.socket] = None
@@ -910,6 +916,12 @@ async def main():
         action="store_true",
         help="Enable verbose output (show all INFO level logs)",
     )
+    parser.add_argument(
+        "-o",
+        "--output-dir",
+        default=None,
+        help="Output directory for saving received files (default: current directory)",
+    )
 
     args = parser.parse_args()
 
@@ -919,7 +931,7 @@ async def main():
     else:
         logger.setLevel(logging.WARNING)
 
-    server = LocalSendServer(name=args.name)
+    server = LocalSendServer(name=args.name, output_dir=args.output_dir)
 
     # Setup signal handlers for graceful shutdown
     def signal_handler():
