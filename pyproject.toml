@@ -1,0 +1,38 @@
+[project]
+name = "localrecv"
+version = "0.1.0"
+description = "Python server implementing the LocalSend protocol for automatic file reception over the local network"
+readme = "README.md"
+requires-python = ">=3.8"
+dependencies = [
+    "aiohttp>=3.9.0",
+    "cryptography>=41.0.0",
+]
+
+[project.scripts]
+localrecv = "localrecv:main"
+
+[build-system]
+requires = ["hatchling"]
+build-backend = "hatchling.build"
+
+[tool.ruff]
+line-length = 100
+target-version = "py38"
+
+[tool.ruff.lint]
+select = [
+    "E",   # pycodestyle errors
+    "W",   # pycodestyle warnings
+    "F",   # pyflakes
+    "I",   # isort
+    "B",   # flake8-bugbear
+    "C4",  # flake8-comprehensions
+    "UP",  # pyupgrade
+]
+ignore = [
+    "E501",  # line too long (handled by line-length setting)
+]
+
+[dependency-groups]
+dev = []

@@ -26,21 +26,44 @@ cd localrecv
 pip install -r requirements.txt
 ```
 
+## Installation with uv (Recommended)
+
+[uv](https://github.com/astral-sh/uv) is an extremely fast Python package installer and resolver, written in Rust. It's 10-100x faster than pip and can significantly speed up your development workflow.
+
+### Install uv
+
+```bash
+# On Linux/macOS
+curl -LsSf https://astral.sh/uv/install.sh | sh
+
+# On Windows
+powershell -c "irm https://astral.sh/uv/install.ps1 | iex"
+
+# Or using pip
+pip install uv
+```
+
+### Run the project
+
+```bash
+uv run localrecv.py
+```
+
 ## Running
 
 ### Basic run
 ```bash
-python localrecv.py
+uv run localrecv.py
 ```
 
 ### Run with device name
 ```bash
-python localrecv.py --name "My Server"
+uv run localrecv.py --name "My Server"
 ```
 
 ### Run with verbose logging
 ```bash
-python localrecv.py --name "My Server" --verbose
+uv run localrecv.py --name "My Server" --verbose
 ```
 
 ## Command Line Arguments
@@ -129,6 +152,30 @@ cd localrecv
 2. Установите зависимости:
 ```bash
 pip install -r requirements.txt
+```
+
+## Установка с помощью uv (Рекомендуется)
+
+[uv](https://github.com/astral-sh/uv) — это чрезвычайно быстрый установщик пакетов и резолвер зависимостей для Python, написанный на Rust. Он в 10-100 раз быстрее pip и может значительно ускорить ваш рабочий процесс разработки.
+
+### Установка uv
+
+```bash
+# На Linux/macOS
+curl -LsSf https://astral.sh/uv/install.sh | sh
+
+# На Windows
+powershell -c "irm https://astral.sh/uv/install.ps1 | iex"
+
+# Или используя pip
+pip install uv
+```
+
+
+### Запуск проекта
+
+```bash
+uv run localrecv.py
 ```
 
 ## Запуск
